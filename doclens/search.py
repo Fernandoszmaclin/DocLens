@@ -37,7 +37,12 @@ CANDIDATE_LIMIT = 30
 def lexical_tokens(text: str) -> tuple[str, ...]:
     # Cada chamada usa uma instância própria: o stemmer mantém estado interno mutável.
     stemmer = snowballstemmer.stemmer("portuguese")
-    words = re.findall(r"[^\W_]+", folded(text))
+    normalized = re.sub(
+        r"(?<![\d.])(\d{1,3}(?:\.\d{3})+)(?![\d.\-/])",
+        lambda match: match.group(1).replace(".", ""),
+        folded(text),
+    )
+    words = re.findall(r"[^\W_]+", normalized)
     return tuple(
         stemmer.stemWord(word)
         for word in words
@@ -45,17 +50,35 @@ def lexical_tokens(text: str) -> tuple[str, ...]:
     )
 
 
+def _thousand_grouped_pattern(digits: str) -> re.Pattern:
+    grouped = re.sub(r"(?<=\d)(?=(?:\d{3})+$)", r"\\.?", digits)
+    return re.compile(r"(?<!\d)" + grouped + r"(?!\d)")
+
+
 def identifier_patterns(query: str) -> list[re.Pattern]:
-    """Códigos e anos explícitos devem existir na fonte; semântica confunde números."""
-    codes = re.findall(
-        r"\b[a-z]{2,}(?=[a-z0-9_/-]*\d)[a-z0-9]*(?:[-_/][a-z0-9]+)*\b", folded(query)
-    )
+    """Códigos e números explícitos devem existir na fonte; semântica confunde números."""
+    normalized = folded(query)
+    codes = re.findall(r"\b[a-z]{2,}(?=[a-z0-9_/-]*\d)[a-z0-9]*(?:[-_/][a-z0-9]+)*\b", normalized)
     patterns = [
         re.compile(r"(?<!\w)" + r"[\s_/.-]*".join(re.findall(r"[a-z]+|\d+", code)) + r"(?!\w)")
         for code in codes
     ]
-    years = re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", query)
-    return patterns + [re.compile(r"(?<!\d)" + year + r"(?!\d)") for year in years]
+    for token in re.findall(r"(?<!\w)\d+(?:[./-]\d+)+(?!\w)", normalized):
+        parts = re.findall(r"\d+", token)
+        digits = "".join(parts)
+        if len(digits) < 4:
+            continue
+        if len(parts) == 2 and len(parts[1]) == 3 and "." in token:
+            patterns.append(_thousand_grouped_pattern(digits))
+        else:
+            patterns.append(re.compile(r"(?<!\d)" + r"[\s./-]*".join(parts) + r"(?!\d)"))
+    for number in re.findall(r"(?<![\w./-])\d{3,}(?![\w./-])", normalized):
+        patterns.append(
+            _thousand_grouped_pattern(number)
+            if len(number) >= 4
+            else re.compile(r"(?<!\d)" + number + r"(?!\d)")
+        )
+    return patterns
 
 
 def matches_identifiers(chunk: dict, patterns: list[re.Pattern]) -> bool:
@@ -218,13 +241,19 @@ def search_policy() -> dict:
             "fallback_min_relevance": -8.0,
             "min_unanchored_score": 0.5,
         },
-        "tfidf": {"min_score": 0.02, "relative_ratio": 0.6, "min_relevance": -2.25},
+        "tfidf": {
+            "min_score": 0.02,
+            "relative_ratio": 0.6,
+            "min_relevance": -2.25,
+            "lexical_fallback_min_relevance": -8.5,
+        },
         "hybrid": {
             "rank_constant": 60,
             "relative_ratio": 0.6,
             "min_relevance": -2.25,
             "relevance_bonus": 0.002,
             "fallback_min_relevance": -8.0,
+            "lexical_fallback_min_relevance": -8.5,
             "origin_head_size": 3,
             "min_unanchored_score": 0.5,
         },
@@ -394,6 +423,21 @@ def _hybrid_corpus_candidates(
     return sorted(chosen, key=lambda pair: pair[1]["score"], reverse=True)
 
 
+def _is_complete_lexical_match(
+    chunk: dict,
+    method: str,
+    query_tokens: set[str],
+    text_tokens: frozenset[str] | set[str],
+) -> bool:
+    if not query_tokens or not query_tokens.issubset(text_tokens):
+        return False
+    if method == "hybrid":
+        return chunk.get("tfidf_score", 0) > 0
+    if method == "tfidf":
+        return chunk.get("score", 0) > 0
+    return False
+
+
 def candidate_is_relevant(
     chunk,
     value,
@@ -437,7 +481,10 @@ def candidate_is_relevant(
         and semantic >= 0.6
         and bool(query_tokens & text_tokens)
     )
-    return verified or strong_agreement
+    complete_lexical = _is_complete_lexical_match(chunk, method, query_tokens, text_tokens) and (
+        value >= selected.get("lexical_fallback_min_relevance", -8.5)
+    )
+    return verified or strong_agreement or complete_lexical
 
 
 def ranking_score(item, method, selected):
@@ -501,8 +548,21 @@ def _verify_candidates(
             if corpus is not None and candidate_indices is not None
             else None
         )
-        anchor_tokens = corpus.anchor_tokens[chunk_index] if chunk_index is not None else None
-        text_tokens = corpus.text_tokens[chunk_index] if chunk_index is not None else None
+        anchor_tokens = (
+            corpus.anchor_tokens[chunk_index]
+            if chunk_index is not None
+            else set(
+                lexical_tokens(
+                    f"{chunk.get('context_text', '')} {chunk['text']} "
+                    f"{chunk.get('source_text', '')}"
+                )
+            )
+        )
+        text_tokens = (
+            corpus.text_tokens[chunk_index]
+            if chunk_index is not None
+            else set(lexical_tokens(chunk["text"]))
+        )
         if candidate_is_relevant(
             chunk,
             score,
@@ -512,12 +572,22 @@ def _verify_candidates(
             anchor_tokens=anchor_tokens,
             text_tokens=text_tokens,
         ):
-            accepted.append({**chunk, "relevance_score": score})
+            accepted.append(
+                {
+                    **chunk,
+                    "relevance_score": score,
+                    "_full_lexical": _is_complete_lexical_match(
+                        chunk, method, query_tokens, text_tokens
+                    ),
+                    "_anchored": bool(query_tokens & anchor_tokens),
+                }
+            )
     return accepted
 
 
 def _filter_hybrid_neighbors(accepted: list[SearchChunk], policy: dict) -> list[SearchChunk]:
     if accepted:
+        has_full_lexical = any(item.get("_full_lexical") for item in accepted)
         semantic_floor = (
             max(item["semantic_score"] for item in accepted) * policy["semantic"]["relative_ratio"]
         )
@@ -529,13 +599,17 @@ def _filter_hybrid_neighbors(accepted: list[SearchChunk], policy: dict) -> list[
         accepted = [
             item
             for item in accepted
-            if item["relevance_score"] >= 0
-            or item["semantic_score"] > 0
-            and item["semantic_score"] >= semantic_floor
-            or (
-                item["tfidf_score"] > 0
-                and item["tfidf_score"] >= lexical_floor
-                and item["relevance_score"] >= policy["tfidf"]["min_relevance"]
+            if not (has_full_lexical and not item.get("_anchored") and item["relevance_score"] < 0)
+            and (
+                item["relevance_score"] >= 0
+                or item.get("_full_lexical", False)
+                or item["semantic_score"] > 0
+                and item["semantic_score"] >= semantic_floor
+                or (
+                    item["tfidf_score"] > 0
+                    and item["tfidf_score"] >= lexical_floor
+                    and item["relevance_score"] >= policy["tfidf"]["min_relevance"]
+                )
             )
         ]
     return accepted
@@ -547,9 +621,17 @@ def _finish_ranking(
     # NLP combina cosseno com um ajuste limitado da avaliação conjunta. TF-IDF
     # mantém a ordem lexical; o verificador rejeita correspondências fora do assunto.
     accepted.sort(
-        key=lambda item: (
-            ranking_score(item, method, selected),
-            item["score"],
+        key=(
+            (lambda item: (ranking_score(item, method, selected), item["score"]))
+            if method == "tfidf"
+            else (
+                lambda item: (
+                    ranking_score(item, method, selected),
+                    item.get("_full_lexical", False),
+                    item["relevance_score"],
+                    item["score"],
+                )
+            )
         ),
         reverse=True,
     )
@@ -559,16 +641,17 @@ def _finish_ranking(
             item
             for item in accepted
             if item["score"] >= floor
-            or method in ("semantic", "hybrid")
-            and item["relevance_score"] >= 0
+            or (method in ("semantic", "hybrid") and item["relevance_score"] >= 0)
+            or (method in ("hybrid", "tfidf") and item.get("_full_lexical", False))
         ]
     if method == "hybrid":
         accepted = [
             {**item, "rrf_score": item["score"], "score": ranking_score(item, method, selected)}
             for item in accepted
         ]
+    hidden_keys = {"embedding", "source_text", "_full_lexical", "_anchored"}
     return [
-        {key: value for key, value in chunk.items() if key not in {"embedding", "source_text"}}
+        {key: value for key, value in chunk.items() if key not in hidden_keys}
         for chunk in accepted[:top_k]
     ]
 
