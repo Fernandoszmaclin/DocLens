@@ -11,7 +11,7 @@ import numpy as np
 from PIL import Image
 
 from doclens.config import MODEL_NAME, Settings
-from doclens.contracts import ModelProvider, ProcessedPage, SearchChunk
+from doclens.contracts import ModelProvider, OCRBlock, ProcessedPage, SearchChunk
 from doclens.errors import DocumentError
 from doclens.models import validate_embeddings
 from doclens.passages import INDEX_VERSION
@@ -39,10 +39,18 @@ class DocumentService:
             chunk["embedding"] = vector
 
     def _process_page(
-        self, original: np.ndarray, number: int, directory: Path
-    ) -> tuple[ProcessedPage, list[SearchChunk]]:
-        image = preprocess_image(original) if self.settings.preprocess else original
-        blocks = recognize(image, self.models.reader)
+        self,
+        original: np.ndarray,
+        number: int,
+        directory: Path,
+        native_blocks: list[OCRBlock] | None = None,
+    ) -> tuple[ProcessedPage, list[SearchChunk], bool]:
+        if native_blocks is not None:
+            image, blocks, used_ocr = original, native_blocks, False
+        else:
+            image = preprocess_image(original) if self.settings.preprocess else original
+            blocks = recognize(image, self.models.reader)
+            used_ocr = True
         Image.fromarray(image).save(directory / f"{number}.png")
         page = {
             "number": number,
@@ -52,7 +60,7 @@ class DocumentService:
             "blocks": blocks,
         }
         chunks = [{**chunk, "page": number} for chunk in make_chunks(blocks, self.models)]
-        return page, chunks
+        return page, chunks, used_ocr
 
     def _ensure_index_locked(self):
         if self.store.index_key() == self.index_key:
@@ -89,12 +97,15 @@ class DocumentService:
         directory = self.settings.data_dir / document_id
         start = time.perf_counter()
         try:
-            images = load_pages(content, filename, self.settings)
+            loaded_pages = load_pages(content, filename, self.settings, include_blocks=True)
             self._ensure_index_locked()
             directory.mkdir()
-            pages, chunks = [], []
-            for number, original in enumerate(images, 1):
-                page, page_chunks = self._process_page(original, number, directory)
+            pages, chunks, any_ocr = [], [], False
+            for number, (original, native_blocks) in enumerate(loaded_pages, 1):
+                page, page_chunks, used_ocr = self._process_page(
+                    original, number, directory, native_blocks=native_blocks
+                )
+                any_ocr = any_ocr or used_ocr
                 pages.append(page)
                 chunks.extend(page_chunks)
             if not chunks:
@@ -110,7 +121,7 @@ class DocumentService:
                 "filename": safe_name,
                 "created_at": datetime.now(UTC).isoformat(),
                 "duration_seconds": time.perf_counter() - start,
-                "preprocess": self.settings.preprocess,
+                "preprocess": bool(self.settings.preprocess and any_ocr),
             }
             self.store.save(document, pages, chunks)
             return self.store.document(document_id)
