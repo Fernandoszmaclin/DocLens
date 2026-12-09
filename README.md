@@ -19,30 +19,6 @@ Por exemplo, ao pesquisar **“problemas nos computadores”**, o DocLens pode e
 um comunicado sobre manutenção de equipamentos, com um trecho sobre notebooks
 que apresentam lentidão e desligamentos inesperados.
 
-## Veja na prática
-
-Capturas da demonstração online em Streamlit, usando um documento fictício.
-A interface da versão local tem um layout diferente.
-
-![Busca no DocLens com o trecho encontrado e a identificação da página](images/screenshots/03-busca-hibrida.jpg)
-
-<details>
-<summary>Ver mais prints: envio, leitura e destaque no documento</summary>
-
-**Envio de documentos e biblioteca**
-
-![Biblioteca do DocLens e controles para enviar documentos](images/screenshots/01-interface.jpg)
-
-**Leitura automática do texto (OCR)**
-
-![DocLens processando o documento de exemplo](images/screenshots/02-processamento-ocr.jpg)
-
-**Trecho destacado na fonte**
-
-![Passagem encontrada destacada na imagem do documento](images/screenshots/04-destaque-na-fonte.jpg)
-
-</details>
-
 ## Para experimentar
 
 Na demonstração online, use arquivos de teste de até **10 MB e cinco páginas**.
@@ -69,6 +45,5 @@ O projeto usa modelos pré-treinados e documentos fictícios. As avaliações me
 
 Stack: Python 3.12, FastAPI e Uvicorn no backend; HTML, CSS e JavaScript na interface local; Streamlit na demonstração online. O processamento de documentos usa EasyOCR, OpenCV, Pillow e pypdfium2. A busca usa Sentence Transformers e scikit-learn. O armazenamento é feito com SQLite, e as dependências são gerenciadas pelo uv.
 
-Os detalhes das avaliações estão nos [relatórios de OCR](reports/results.md) e
-[de busca](reports/hybrid-search.md). Código e documentos fictícios sob a [licença MIT](LICENSE).
+Código e documentos fictícios sob a [licença MIT](LICENSE).
 Bibliotecas e modelos mantêm suas próprias licenças.
