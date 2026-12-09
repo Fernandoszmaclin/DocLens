@@ -2,13 +2,14 @@
 
 import json
 import sqlite3
+import struct
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
-from doclens.contracts import OCRBlock, SearchChunk
+from doclens.contracts import OCRBlock, SearchChunk, Span
 from doclens.passages import passage_boxes
 
 
@@ -35,6 +36,10 @@ class Store:
                     embedding BLOB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_chunks_document_page
+                    ON chunks(document_id, page);
+                CREATE INDEX IF NOT EXISTS idx_documents_created_at
+                    ON documents(created_at DESC, id);
             """)
             if "spans" not in {
                 row["name"] for row in connection.execute("PRAGMA table_info(chunks)")
@@ -71,9 +76,9 @@ class Store:
                     document["preprocess"],
                 ),
             )
-            for page in pages:
-                connection.execute(
-                    "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?)",
+            connection.executemany(
+                "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?)",
+                [
                     (
                         document["id"],
                         page["number"],
@@ -81,27 +86,28 @@ class Store:
                         page["height"],
                         page["text"],
                         json.dumps(page["blocks"], ensure_ascii=False),
-                    ),
-                )
-            for chunk in chunks:
-                self._insert_chunk(connection, {**chunk, "document_id": document["id"]})
+                    )
+                    for page in pages
+                ],
+            )
+            connection.executemany(
+                "INSERT INTO chunks "
+                "(id, document_id, page, text, block_ids, embedding, spans, context_text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [self._chunk_row({**chunk, "document_id": document["id"]}) for chunk in chunks],
+            )
 
     @staticmethod
-    def _insert_chunk(connection, chunk):
-        connection.execute(
-            "INSERT INTO chunks "
-            "(id, document_id, page, text, block_ids, embedding, spans, context_text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                chunk["id"],
-                chunk["document_id"],
-                chunk["page"],
-                chunk["text"],
-                json.dumps(chunk["block_ids"]),
-                chunk["embedding"].astype("<f4").tobytes(),
-                json.dumps(chunk["spans"]),
-                chunk.get("context_text", ""),
-            ),
+    def _chunk_row(chunk: dict) -> tuple:
+        return (
+            chunk["id"],
+            chunk["document_id"],
+            chunk["page"],
+            chunk["text"],
+            json.dumps(chunk["block_ids"]),
+            chunk["embedding"].astype("<f4").tobytes(),
+            json.dumps(chunk["spans"]),
+            chunk.get("context_text", ""),
         )
 
     def index_key(self) -> str | None:
@@ -128,9 +134,31 @@ class Store:
         # Tudo em uma transação: falha de inferência ou escrita não remove o índice anterior.
         with self.connect() as connection:
             connection.execute("DELETE FROM chunks")
-            for chunk in chunks:
-                self._insert_chunk(connection, chunk)
+            connection.executemany(
+                "INSERT INTO chunks "
+                "(id, document_id, page, text, block_ids, embedding, spans, context_text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [self._chunk_row(chunk) for chunk in chunks],
+            )
             connection.execute("INSERT OR REPLACE INTO metadata VALUES ('index', ?)", (key,))
+
+    def revision(self) -> tuple[int, int, int]:
+        """Identifica alterações no banco (inclusive externas) pelo stat + change counter SQLite."""
+        try:
+            stat = self.database.stat()
+        except OSError:
+            return (0, 0, 0)
+        change_counter = 0
+        if stat.st_size >= 28:
+            try:
+                with self.database.open("rb") as stream:
+                    stream.seek(24)
+                    header = stream.read(4)
+                    if len(header) == 4:
+                        change_counter = struct.unpack(">I", header)[0]
+            except OSError:
+                return (0, 0, 0)
+        return (stat.st_mtime_ns, stat.st_size, change_counter)
 
     def list_documents(self) -> list[dict]:
         with self.connect() as connection:
@@ -198,3 +226,75 @@ class Store:
                 item["embedding"] = np.frombuffer(item["embedding"], dtype="<f4").copy()
                 result.append(item)
             return result
+
+    def search_chunks(
+        self,
+    ) -> tuple[list[SearchChunk], dict[str, tuple[str, int, list[Span], list[int]]]]:
+        """Carrega trechos sem geometria de páginas; caixas são resolvidas sob demanda."""
+        with self.connect() as connection:
+            rows = connection.execute("""
+                SELECT c.id, c.document_id, c.page, c.text, c.block_ids, c.spans,
+                       c.context_text, c.embedding, d.filename, p.text AS source_text
+                FROM chunks c
+                JOIN documents d ON d.id=c.document_id
+                JOIN pages p ON p.document_id=c.document_id AND p.number=c.page
+                ORDER BY d.created_at, c.page, c.id
+            """)
+            result: list[SearchChunk] = []
+            geometry_meta: dict[str, tuple[str, int, list[Span], list[int]]] = {}
+            for row in rows:
+                item = dict(row)
+                ids = json.loads(item.pop("block_ids"))
+                spans = json.loads(item.pop("spans"))
+                geometry_meta[item["id"]] = (item["document_id"], item["page"], spans, ids)
+                item["embedding"] = np.frombuffer(item["embedding"], dtype="<f4").copy()
+                result.append(item)
+            return result, geometry_meta
+
+    def attach_boxes(
+        self,
+        hits: list[dict],
+        geometry_meta: dict[str, tuple[str, int, list[Span], list[int]]],
+    ) -> list[dict]:
+        """Calcula caixas de destaque somente para os resultados finais retornados pela busca."""
+        if not hits:
+            return []
+        needed = list(
+            dict.fromkeys(
+                (geometry_meta[hit["id"]][0], geometry_meta[hit["id"]][1])
+                for hit in hits
+                if "boxes" not in hit and hit.get("id") in geometry_meta
+            )
+        )
+        pages: dict[tuple[str, int], tuple[list[OCRBlock], dict[int, OCRBlock]]] = {}
+        if needed:
+            where = " OR ".join("(document_id=? AND number=?)" for _ in needed)
+            params = [value for pair in needed for value in pair]
+            with self.connect() as connection:
+                for row in connection.execute(
+                    f"SELECT document_id, number, blocks FROM pages WHERE {where}",
+                    params,
+                ):
+                    blocks = json.loads(row["blocks"])
+                    pages[(row["document_id"], row["number"])] = (
+                        blocks,
+                        {block["id"]: block for block in blocks},
+                    )
+        hydrated = []
+        for hit in hits:
+            if "boxes" in hit or hit.get("id") not in geometry_meta:
+                hydrated.append(hit)
+                continue
+            document_id, page_number, spans, ids = geometry_meta[hit["id"]]
+            blocks, blocks_by_id = pages[(document_id, page_number)]
+            boxes = (
+                passage_boxes(blocks, spans, blocks_by_id=blocks_by_id)
+                if spans
+                else [
+                    [point.copy() for point in block["box"]]
+                    for block in blocks
+                    if block["id"] in ids
+                ]
+            )
+            hydrated.append({**hit, "boxes": boxes})
+        return hydrated

@@ -16,7 +16,7 @@ from doclens.errors import DocumentError
 from doclens.models import validate_embeddings
 from doclens.passages import INDEX_VERSION
 from doclens.query import interpret_query
-from doclens.search import make_chunks, rank_chunks
+from doclens.search import SearchCorpus, make_chunks, rank_chunks
 from doclens.storage import Store
 from doclens.vision import load_pages, preprocess_image, recognize
 
@@ -26,6 +26,9 @@ class DocumentService:
         self.settings, self.models = settings, models
         self.store = Store(settings.data_dir)
         self.lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._verified_index: tuple[tuple[int, int, int], str] | None = None
+        self._corpus_cache: tuple[tuple[int, int, int], SearchCorpus, dict] | None = None
 
     @property
     def index_key(self):
@@ -63,7 +66,11 @@ class DocumentService:
         return page, chunks, used_ocr
 
     def _ensure_index_locked(self):
+        rev = self.store.revision()
         if self.store.index_key() == self.index_key:
+            if rev != (0, 0, 0):
+                with self._cache_lock:
+                    self._verified_index = (rev, self.index_key)
             return
         pages = self.store.pages_for_index()
         chunks = []
@@ -77,9 +84,21 @@ class DocumentService:
         if pages:
             self.store.backup_index()
         self.store.replace_index(chunks, self.index_key)
+        rev = self.store.revision()
+        if rev != (0, 0, 0):
+            with self._cache_lock:
+                self._verified_index = (rev, self.index_key)
+                self._corpus_cache = None
 
     def ensure_index(self):
+        rev = self.store.revision()
+        with self._cache_lock:
+            if rev != (0, 0, 0) and self._verified_index == (rev, self.index_key):
+                return
         if self.store.index_key() == self.index_key:
+            if rev != (0, 0, 0):
+                with self._cache_lock:
+                    self._verified_index = (rev, self.index_key)
             return
         if not self.lock.acquire(blocking=False):
             raise DocumentError("O índice está sendo atualizado. Aguarde e tente novamente.", 409)
@@ -87,6 +106,18 @@ class DocumentService:
             self._ensure_index_locked()
         finally:
             self.lock.release()
+
+    def _search_snapshot(self) -> tuple[SearchCorpus, dict]:
+        rev = self.store.revision()
+        with self._cache_lock:
+            if self._corpus_cache is not None and rev != (0, 0, 0) and self._corpus_cache[0] == rev:
+                return self._corpus_cache[1], self._corpus_cache[2]
+        chunks, geometry_meta = self.store.search_chunks()
+        corpus = SearchCorpus(chunks)
+        if rev != (0, 0, 0) and self.store.revision() == rev:
+            with self._cache_lock:
+                self._corpus_cache = (rev, corpus, geometry_meta)
+        return corpus, geometry_meta
 
     def ingest(self, content: bytes, filename: str) -> dict:
         if not self.lock.acquire(blocking=False):
@@ -124,6 +155,11 @@ class DocumentService:
                 "preprocess": bool(self.settings.preprocess and any_ocr),
             }
             self.store.save(document, pages, chunks)
+            rev = self.store.revision()
+            if rev != (0, 0, 0):
+                with self._cache_lock:
+                    self._verified_index = (rev, self.index_key)
+                    self._corpus_cache = None
             return self.store.document(document_id)
         except Exception:
             # O alvo calculado precisa continuar dentro do diretório de dados configurado.
@@ -138,7 +174,7 @@ class DocumentService:
 
     def search_response(self, query: str, method: str, top_k: int) -> dict:
         self.ensure_index()
-        chunks = self.store.chunks()
+        corpus, geometry_meta = self._search_snapshot()
         response = {
             "query": query,
             "method": method,
@@ -147,19 +183,26 @@ class DocumentService:
             "excluded_terms": [],
             "results": [],
         }
-        if not chunks:
+        if not corpus.chunks:
             return response
         if self.models.token_length(query) > self.models.token_budget:
             raise DocumentError("A consulta é muito longa para o modelo. Use uma frase mais curta.")
-        interpretation = interpret_query(chunks, query)
+        interpretation = interpret_query(corpus.chunks, query, vocabulary=corpus.vocabulary)
         if self.models.token_length(interpretation.query) > self.models.token_budget:
             raise DocumentError("A consulta é muito longa para o modelo. Use uma frase mais curta.")
+        hits = rank_chunks(
+            corpus.chunks,
+            query,
+            method,
+            self.models,
+            top_k,
+            interpretation=interpretation,
+            corpus=corpus,
+        )
         return {
             **response,
             "interpreted_query": interpretation.query,
             "corrections": interpretation.corrections,
             "excluded_terms": interpretation.excluded_terms,
-            "results": rank_chunks(
-                chunks, query, method, self.models, top_k, interpretation=interpretation
-            ),
+            "results": self.store.attach_boxes(hits, geometry_meta),
         }
