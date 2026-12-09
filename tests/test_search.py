@@ -281,3 +281,64 @@ def test_passage_metric_requires_one_target_sentence_not_scattered_words():
     )
     assert precision == 1
     assert not focused
+
+
+def test_tabular_rows_without_punctuation_stay_separate_passages():
+    blocks = [
+        {"id": 0, "text": "23103 Compiladores", "box": [[20, 40], [200, 40], [200, 56], [20, 56]]},
+        {"id": 1, "text": "U Gerson", "box": [[300, 40], [390, 40], [390, 56], [300, 56]]},
+        {"id": 2, "text": "14/12 08:00 1208", "box": [[460, 40], [600, 40], [600, 56], [460, 56]]},
+        {
+            "id": 3,
+            "text": "23088 Sistemas Operacionais",
+            "box": [[20, 60], [230, 60], [230, 76], [20, 76]],
+        },
+        {"id": 4, "text": "A Pedro Marcos", "box": [[300, 60], [420, 60], [420, 76], [300, 76]]},
+        {"id": 5, "text": "17/12 14:00 1204", "box": [[460, 60], [600, 60], [600, 76], [460, 76]]},
+    ]
+    chunks = make_chunks(blocks, FakeModels())
+    assert [chunk["text"] for chunk in chunks] == [
+        "23103 Compiladores U Gerson 14/12 08:00 1208",
+        "23088 Sistemas Operacionais A Pedro Marcos 17/12 14:00 1204",
+    ]
+
+
+def test_clause_prefixes_and_portuguese_abbreviations_stay_intact():
+    text = (
+        "Cláusula 8ª. O valor do aluguel mensal na Estr. Roberto Socoowski é R$ 1000,00. "
+        "01112 Prob. Est. Aplicada à Engenharia."
+    )
+    assert [text[a:b] for a, b in sentence_ranges(text)] == [
+        "Cláusula 8ª. O valor do aluguel mensal na Estr. Roberto Socoowski é R$ 1000,00.",
+        "01112 Prob. Est. Aplicada à Engenharia.",
+    ]
+
+
+def test_uppercase_header_title_is_detected_without_picking_body_clauses():
+    blocks = [
+        {
+            "id": 0,
+            "text": "CONTRATO DE LOCAÇÃO DE APARTAMENTO",
+            "box": [[100, 40], [500, 40], [500, 70], [100, 70]],
+        },
+        {
+            "id": 1,
+            "text": (
+                "Pelo presente instrumento, as partes acordam as condições gerais do contrato "
+                "firmado nesta data para fins exclusivamente residenciais."
+            ),
+            "box": [[50, 110], [650, 110], [650, 130], [50, 130]],
+        },
+        {
+            "id": 2,
+            "text": "As obrigações descritas neste termo entram em vigor imediatamente.",
+            "box": [[50, 134], [650, 134], [650, 154], [50, 154]],
+        },
+        {
+            "id": 3,
+            "text": "Cláusula 2ª.",
+            "box": [[50, 170], [170, 170], [170, 202], [50, 202]],
+        },
+    ]
+    chunks = make_chunks(blocks, FakeModels())
+    assert all(chunk["context_text"] == "CONTRATO DE LOCAÇÃO DE APARTAMENTO" for chunk in chunks)
