@@ -57,7 +57,13 @@ def _library_vocabulary(chunks: list[SearchChunk]) -> set[str]:
     return {folded(word) for word in words}
 
 
-def _correct_spelling(query: str, vocabulary: set[str]) -> tuple[str, list[dict[str, str]]]:
+def library_vocabulary(chunks: list[SearchChunk]) -> frozenset[str]:
+    return frozenset(_library_vocabulary(chunks))
+
+
+def _correct_spelling(
+    query: str, vocabulary: set[str] | frozenset[str]
+) -> tuple[str, list[dict[str, str]]]:
     spell, known = spelling_dictionary()
     corrections = []
 
@@ -92,7 +98,13 @@ def _correct_spelling(query: str, vocabulary: set[str]) -> tuple[str, list[dict[
     return corrected, corrections
 
 
-def interpret_query(chunks: list[SearchChunk], query: str) -> QueryInterpretation:
+def interpret_query(
+    chunks: list[SearchChunk],
+    query: str,
+    *,
+    vocabulary: set[str] | frozenset[str] | None = None,
+) -> QueryInterpretation:
     focused, excluded = _split_preference(query)
-    corrected, corrections = _correct_spelling(focused, _library_vocabulary(chunks))
+    vocab = _library_vocabulary(chunks) if vocabulary is None else vocabulary
+    corrected, corrections = _correct_spelling(focused, vocab)
     return QueryInterpretation(corrected, corrections, excluded)
