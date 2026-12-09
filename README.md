@@ -174,32 +174,6 @@ uv run pytest -m models -q
 - **Diagnóstico:** repetir as buscas sobre transcrição correta, OCR limpo e OCR degradado.
   Isso ajuda a identificar quanto da perda de qualidade vem do reconhecimento de texto.
 
-O OCR e a busca original permanecem reproduzíveis em [reports/results.md](reports/results.md),
-com dados completos em [reports/metrics.json](reports/metrics.json). `--refresh` recalcula o OCR;
-sem essa opção, a avaliação reutiliza o cache local de OCR.
-
-A comparação dos três modos está em [reports/hybrid-search.md](reports/hybrid-search.md),
-com consultas, pontuações componentes e trechos no JSON correspondente. Sobre OCR limpo,
-a opção híbrida encontrou uma passagem focada no primeiro resultado em **20/20** consultas;
-NLP em **19/20** e TF-IDF em **15/20**. Os três métodos rejeitaram **10/10** perguntas sem
-resposta; TF-IDF rejeitou **10/10**, mas deixou três paráfrases válidas sem resultado.
-Sobre OCR degradado, a híbrida teve foco em top 1 em **19/20** consultas. Esses dados são
-diagnóstico de um corpus sintético já inspecionado, não uma garantia para documentos reais.
-
-Uma rodada adicional investigou entradas inválidas, falhas de modelos, uploads alterados e
-respostas HTTP fora de ordem. As correções e os resultados estão em
-[reports/hardening.md](reports/hardening.md). Em 15 consultas adicionais anotadas, a híbrida
-obteve foco no primeiro trecho em **13/15**; rejeitou **7/7** consultas sem resposta e passou
-**4/4** casos de referências explícitas. Os dois casos sem resultado exigem detalhes que
-não constam explicitamente no corpus. A investigação dos cinco casos está em
-[reports/query-recovery.md](reports/query-recovery.md). Esse conjunto ampliado revela limites que as primeiras
-20 consultas não mostravam; todos os casos estão em `reports/search-stress.json`.
-
-A melhoria anterior está em [reports/search-comparison.md](reports/search-comparison.md),
-com consultas e trechos no JSON correspondente. `scripts/search_baseline.py` preserva a busca
-anterior exclusivamente para essa comparação. O relatório informa quando o TF-IDF deixa
-paráfrases sem resposta após remover correspondências fracas.
-
 Na avaliação inicial, o tratamento reduziu a CER dos documentos degradados de avaliação de
 **11,11% para 1,20%**. Nas 13 consultas de avaliação sobre OCR, TF-IDF obteve **100%** de
 Recall@3 e a busca semântica **84,6%**. Neste corpus, a referência lexical foi melhor; os dois
