@@ -95,3 +95,24 @@ def test_related_sentence_can_use_topic_evidence_elsewhere_on_the_same_page(meth
     hits = rank_chunks(chunks, "Carro e motorista para uma visita", method, Models(), 3)
     assert hits and hits[0]["text"] == chunks[0]["text"]
     assert "source_text" not in hits[0]
+
+
+@pytest.mark.parametrize("method", ["hybrid", "semantic", "tfidf"])
+def test_ordinal_suffix_queries_match_clause_numbers(method):
+    class Models(FakeModels):
+        def rerank(self, query, texts):
+            return np.array([4.0 if "8ª" in text else -5.0 for text in texts], dtype=np.float32)
+
+    chunks = [
+        {
+            "text": "Cláusula 8ª. O valor do aluguel mensal é de R$ 1000,00.",
+            "embedding": np.array([1, 0, 0]),
+        },
+        {
+            "text": "Cláusula 9ª. Multa por atraso no pagamento.",
+            "embedding": np.array([0.8, 0, 0]),
+        },
+    ]
+    hits = rank_chunks(chunks, "Cláusula 8", method, Models(), 5)
+    assert len(hits) == 1
+    assert "Cláusula 8ª" in hits[0]["text"]

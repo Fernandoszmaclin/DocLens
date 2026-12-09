@@ -342,3 +342,79 @@ def test_uppercase_header_title_is_detected_without_picking_body_clauses():
     ]
     chunks = make_chunks(blocks, FakeModels())
     assert all(chunk["context_text"] == "CONTRATO DE LOCAÇÃO DE APARTAMENTO" for chunk in chunks)
+
+
+@pytest.mark.parametrize("method", ["hybrid", "semantic", "tfidf"])
+def test_numeric_codes_and_formatted_numbers_must_match_source(method):
+    chunks = [
+        {
+            "document_id": "exames",
+            "text": "23103 Compiladores U Gerson 14/12 08:00 1208",
+            "embedding": np.array([0.8, 0, 0]),
+        },
+        {
+            "document_id": "comp",
+            "text": "23163-U Introdução à Engenharia de Computação",
+            "embedding": np.array([0.9, 0, 0]),
+        },
+        {
+            "document_id": "caucao",
+            "text": "O valor de R$ 1.500,00 de caução será restituído na entrega das chaves.",
+            "embedding": np.array([0.7, 0, 0]),
+        },
+    ]
+    hits = rank_chunks(chunks, "23103", method, FakeModels(), 5)
+    assert [hit["document_id"] for hit in hits] == ["exames"]
+
+    money_hits = rank_chunks(chunks, "1500", method, FakeModels(), 5)
+    assert [hit["document_id"] for hit in money_hits] == ["caucao"]
+
+
+@pytest.mark.parametrize("method", ["hybrid", "tfidf"])
+def test_complete_lexical_match_recovers_moderate_reranker_rejection_but_rejects_partial(method):
+    class ModerateRejectModels(FakeModels):
+        def rerank(self, query, texts):
+            return np.full(len(texts), -4.5, dtype=np.float32)
+
+    class StrongRejectModels(FakeModels):
+        def rerank(self, query, texts):
+            return np.full(len(texts), -9.0, dtype=np.float32)
+
+    chunks = [
+        {
+            "document_id": "exato",
+            "text": "Multa e IPTU do imóvel.",
+            "embedding": np.array([0.3, 0, 0]),
+        },
+        {
+            "document_id": "parcial",
+            "text": "O valor do aluguel mensal está definido.",
+            "embedding": np.array([0.3, 0, 0]),
+        },
+    ]
+    hits = rank_chunks(chunks, "IPTU", method, ModerateRejectModels(), 5)
+    assert [hit["document_id"] for hit in hits] == ["exato"]
+
+    assert rank_chunks(chunks, "Valor da fatura", method, ModerateRejectModels(), 5) == []
+    assert rank_chunks(chunks, "IPTU", method, StrongRejectModels(), 5) == []
+
+
+def test_hybrid_suppresses_unanchored_noise_when_complete_lexical_match_exists():
+    class Models(FakeModels):
+        def rerank(self, query, texts):
+            return np.array([0.1 if "PIX" in text else -2.2 for text in texts], dtype=np.float32)
+
+    chunks = [
+        {
+            "id": "pix",
+            "text": "Chave PIX(CPF): 031.001.570-79 na Caixa Econômica.",
+            "embedding": np.array([0.5, 0, 0]),
+        },
+        {
+            "id": "ruido",
+            "text": "INSTITUTO HORIZONTE DOCUMENTO FICTÍCIO",
+            "embedding": np.array([0.55, 0, 0]),
+        },
+    ]
+    hits = rank_chunks(chunks, "PIX", "hybrid", Models(), 5)
+    assert [hit["id"] for hit in hits] == ["pix"]

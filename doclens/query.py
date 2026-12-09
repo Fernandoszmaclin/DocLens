@@ -11,8 +11,9 @@ from doclens.contracts import SearchChunk
 
 
 def folded(text: str) -> str:
+    cleaned = re.sub(r"(?<=\d)[ªº°](?!\w)", "", text)
     return "".join(
-        c for c in unicodedata.normalize("NFKD", text.casefold()) if not unicodedata.combining(c)
+        c for c in unicodedata.normalize("NFKD", cleaned.casefold()) if not unicodedata.combining(c)
     )
 
 
