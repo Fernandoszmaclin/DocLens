@@ -418,3 +418,66 @@ def test_hybrid_suppresses_unanchored_noise_when_complete_lexical_match_exists()
     ]
     hits = rank_chunks(chunks, "PIX", "hybrid", Models(), 5)
     assert [hit["id"] for hit in hits] == ["pix"]
+
+
+@pytest.mark.parametrize("method", ["hybrid", "semantic", "tfidf"])
+def test_short_dates_and_times_match_only_their_own_passage(method):
+    page_text = (
+        "23096 Proj. Desenvolvimento de Software I A Andre Luis 07/12 14:00 1204\n"
+        "01106 Desenho Técnico B Karen 16/12 09:00 EG-101"
+    )
+    chunks = [
+        {
+            "id": "certo",
+            "text": "23096 Proj. Desenvolvimento de Software I A Andre Luis 07/12 14:00 1204",
+            "source_text": page_text,
+            "embedding": np.array([0.7, 0, 0]),
+        },
+        {
+            "id": "outra_data",
+            "text": "01106 Desenho Técnico B Karen 16/12 09:00 EG-101",
+            "source_text": page_text,
+            "embedding": np.array([0.9, 0, 0]),
+        },
+    ]
+    assert [hit["id"] for hit in rank_chunks(chunks, "07/12", method, FakeModels(), 5)] == ["certo"]
+    assert [hit["id"] for hit in rank_chunks(chunks, "14:00", method, FakeModels(), 5)] == ["certo"]
+
+
+def test_hybrid_hides_zero_lexical_page_neighbors_when_exact_matches_exist():
+    class Models(FakeModels):
+        def rerank(self, query, texts):
+            return np.array(
+                [
+                    1.5 if "despesas" in text else (-3.0 if "depositará" in text else 0.23)
+                    for text in texts
+                ],
+                dtype=np.float32,
+            )
+
+    page_text = (
+        "Deverá arcar com as despesas necessárias à reparação do imóvel.\n"
+        "PARÁGRAFO PRIMEIRO: O LOCATÁRIO depositará o valor de R$ 2.800,00."
+    )
+    chunks = [
+        {
+            "id": "exato",
+            "text": "Deverá arcar com as despesas necessárias à reparação do imóvel.",
+            "source_text": page_text,
+            "embedding": np.array([0.6, 0, 0]),
+        },
+        {
+            "id": "mesma_pagina",
+            "text": "PARÁGRAFO PRIMEIRO: O LOCATÁRIO depositará o valor de R$ 2.800,00.",
+            "source_text": page_text,
+            "embedding": np.array([0.55, 0, 0]),
+        },
+        {
+            "id": "fraco_positivo",
+            "text": "Referência: HORARIOS 03 Data: 03 de outubro de 2026",
+            "source_text": "Referência: HORARIOS 03 Data: 03 de outubro de 2026",
+            "embedding": np.array([0.58, 0, 0]),
+        },
+    ]
+    hits = rank_chunks(chunks, "despesas", "hybrid", Models(), 5)
+    assert [hit["id"] for hit in hits] == ["exato"]

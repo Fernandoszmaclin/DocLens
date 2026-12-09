@@ -55,6 +55,28 @@ def _thousand_grouped_pattern(digits: str) -> re.Pattern:
     return re.compile(r"(?<!\d)" + grouped + r"(?!\d)")
 
 
+def _clock_patterns(normalized: str) -> list[re.Pattern]:
+    patterns = []
+    for clock in re.findall(r"(?<!\w)\d{1,2}:\d{2}(?!\w)", normalized):
+        hour, minute = clock.split(":")
+        patterns.append(re.compile(r"(?<!\d)" + hour + r"\s*:\s*" + minute + r"(?!\d)"))
+    return patterns
+
+
+def _short_date_patterns(normalized: str) -> list[re.Pattern]:
+    patterns = []
+    for token in re.findall(r"(?<!\w)\d{1,2}/\d{1,2}(?!\w|/\d)", normalized):
+        day, month = token.split("/")
+        patterns.append(re.compile(r"(?<!\d)" + day + r"\s*/\s*" + month + r"(?!\d|/\d)"))
+    return patterns
+
+
+def passage_identifier_patterns(query: str) -> list[re.Pattern]:
+    """Datas curtas (DD/MM) e horários (HH:MM) devem ocorrer no próprio trecho."""
+    normalized = folded(query)
+    return _short_date_patterns(normalized) + _clock_patterns(normalized)
+
+
 def identifier_patterns(query: str) -> list[re.Pattern]:
     """Códigos e números explícitos devem existir na fonte; semântica confunde números."""
     normalized = folded(query)
@@ -63,16 +85,17 @@ def identifier_patterns(query: str) -> list[re.Pattern]:
         re.compile(r"(?<!\w)" + r"[\s_/.-]*".join(re.findall(r"[a-z]+|\d+", code)) + r"(?!\w)")
         for code in codes
     ]
+    patterns.extend(_clock_patterns(normalized))
     for token in re.findall(r"(?<!\w)\d+(?:[./-]\d+)+(?!\w)", normalized):
         parts = re.findall(r"\d+", token)
         digits = "".join(parts)
-        if len(digits) < 4:
+        if len(digits) < 4 and not ("/" in token and len(digits) >= 3):
             continue
         if len(parts) == 2 and len(parts[1]) == 3 and "." in token:
             patterns.append(_thousand_grouped_pattern(digits))
         else:
             patterns.append(re.compile(r"(?<!\d)" + r"[\s./-]*".join(parts) + r"(?!\d)"))
-    for number in re.findall(r"(?<![\w./-])\d{3,}(?![\w./-])", normalized):
+    for number in re.findall(r"(?<![\w./:-])\d{3,}(?![\w./:-])", normalized):
         patterns.append(
             _thousand_grouped_pattern(number)
             if len(number) >= 4
@@ -86,6 +109,11 @@ def matches_identifiers(chunk: dict, patterns: list[re.Pattern]) -> bool:
         "\n".join(chunk.get(key, "") for key in ("source_text", "filename", "context_text", "text"))
     )
     return all(pattern.search(source) for pattern in patterns)
+
+
+def matches_passage_identifiers(chunk: dict, patterns: list[re.Pattern]) -> bool:
+    passage = folded(f"{chunk.get('context_text', '')}\n{chunk['text']}")
+    return all(pattern.search(passage) for pattern in patterns)
 
 
 class SearchCorpus:
@@ -102,6 +130,9 @@ class SearchCorpus:
                 )
             )
             for chunk in chunks
+        )
+        self.folded_passages = tuple(
+            folded(f"{chunk.get('context_text', '')}\n{chunk['text']}") for chunk in chunks
         )
         self.exclusion_tokens = tuple(
             frozenset(lexical_tokens(f"{chunk.get('context_text', '')} {chunk['text']}"))
@@ -160,7 +191,12 @@ class SearchCorpus:
                 self._tfidf_ready = True
             return self._tfidf_index
 
-    def filter_indices(self, excluded_terms: list[str], identifiers: list[re.Pattern]) -> list[int]:
+    def filter_indices(
+        self,
+        excluded_terms: list[str],
+        identifiers: list[re.Pattern],
+        passage_identifiers: list[re.Pattern] | None = None,
+    ) -> list[int]:
         indices = list(range(len(self.chunks)))
         for excluded in excluded_terms:
             excluded_tokens = set(lexical_tokens(excluded))
@@ -183,6 +219,14 @@ class SearchCorpus:
                 index
                 for index in indices
                 if all(pattern.search(self.folded_sources[index]) for pattern in identifiers)
+            ]
+        if passage_identifiers:
+            indices = [
+                index
+                for index in indices
+                if all(
+                    pattern.search(self.folded_passages[index]) for pattern in passage_identifiers
+                )
             ]
         return indices
 
@@ -254,6 +298,7 @@ def search_policy() -> dict:
             "relevance_bonus": 0.002,
             "fallback_min_relevance": -8.0,
             "lexical_fallback_min_relevance": -8.5,
+            "min_semantic_only_relevance": 2.0,
             "origin_head_size": 3,
             "min_unanchored_score": 0.5,
         },
@@ -500,7 +545,10 @@ def ranking_score(item, method, selected):
 
 
 def _filter_chunks(
-    chunks: list[SearchChunk], excluded_terms: list[str], identifiers: list[re.Pattern]
+    chunks: list[SearchChunk],
+    excluded_terms: list[str],
+    identifiers: list[re.Pattern],
+    passage_identifiers: list[re.Pattern] | None = None,
 ) -> list[SearchChunk]:
     for excluded in excluded_terms:
         excluded_tokens = set(lexical_tokens(excluded))
@@ -516,6 +564,10 @@ def _filter_chunks(
             ]
     if identifiers:
         chunks = [chunk for chunk in chunks if matches_identifiers(chunk, identifiers)]
+    if passage_identifiers:
+        chunks = [
+            chunk for chunk in chunks if matches_passage_identifiers(chunk, passage_identifiers)
+        ]
     return chunks
 
 
@@ -579,7 +631,6 @@ def _verify_candidates(
                     "_full_lexical": _is_complete_lexical_match(
                         chunk, method, query_tokens, text_tokens
                     ),
-                    "_anchored": bool(query_tokens & anchor_tokens),
                 }
             )
     return accepted
@@ -588,6 +639,7 @@ def _verify_candidates(
 def _filter_hybrid_neighbors(accepted: list[SearchChunk], policy: dict) -> list[SearchChunk]:
     if accepted:
         has_full_lexical = any(item.get("_full_lexical") for item in accepted)
+        min_semantic_only = policy["hybrid"].get("min_semantic_only_relevance", 2.0)
         semantic_floor = (
             max(item["semantic_score"] for item in accepted) * policy["semantic"]["relative_ratio"]
         )
@@ -599,7 +651,11 @@ def _filter_hybrid_neighbors(accepted: list[SearchChunk], policy: dict) -> list[
         accepted = [
             item
             for item in accepted
-            if not (has_full_lexical and not item.get("_anchored") and item["relevance_score"] < 0)
+            if not (
+                has_full_lexical
+                and item["tfidf_score"] == 0
+                and item["relevance_score"] < min_semantic_only
+            )
             and (
                 item["relevance_score"] >= 0
                 or item.get("_full_lexical", False)
@@ -649,7 +705,7 @@ def _finish_ranking(
             {**item, "rrf_score": item["score"], "score": ranking_score(item, method, selected)}
             for item in accepted
         ]
-    hidden_keys = {"embedding", "source_text", "_full_lexical", "_anchored"}
+    hidden_keys = {"embedding", "source_text", "_full_lexical"}
     return [
         {key: value for key, value in chunk.items() if key not in hidden_keys}
         for chunk in accepted[:top_k]
@@ -677,11 +733,14 @@ def rank_chunks(
         return []
     policy = policy or search_policy()
     identifiers = identifier_patterns(query)
+    passage_identifiers = passage_identifier_patterns(query)
     selected = policy[method]
     if use_corpus:
         active_indices: list[int] | None = None
-        if interpretation.excluded_terms or identifiers:
-            filtered_indices = corpus.filter_indices(interpretation.excluded_terms, identifiers)
+        if interpretation.excluded_terms or identifiers or passage_identifiers:
+            filtered_indices = corpus.filter_indices(
+                interpretation.excluded_terms, identifiers, passage_identifiers
+            )
             if not filtered_indices:
                 return []
             if len(filtered_indices) < len(corpus.chunks):
@@ -706,8 +765,10 @@ def rank_chunks(
             candidate_indices=candidate_indices,
         )
     else:
-        chunks = _filter_chunks(chunks, interpretation.excluded_terms, identifiers)
-        if identifiers and not chunks:
+        chunks = _filter_chunks(
+            chunks, interpretation.excluded_terms, identifiers, passage_identifiers
+        )
+        if (identifiers or passage_identifiers) and not chunks:
             return []
         candidates = (
             hybrid_candidates(chunks, query, models, policy)
